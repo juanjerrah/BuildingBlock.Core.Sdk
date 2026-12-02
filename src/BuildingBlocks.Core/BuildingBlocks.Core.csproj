@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>BuildingBlocks.Core</RootNamespace>
+    <IsPackable>true</IsPackable>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <PackageId>BuildingBlocks.Core</PackageId>
+    <Description>Building block com utilidades para qualquer aplicação: Result pattern, modelo padronizado de resposta de API (ApiResponse), exceções tipadas, paginação e extensions para string, números, datas, coleções, enums e documentos brasileiros (CPF/CNPJ).</Description>
+    <PackageTags>result;api-response;error-handling;extensions;cpf;cnpj;buildingblocks</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- A mesma documentação acompanha os dois pacotes do Core -->
+    <None Include="../../README.md" Pack="true" PackagePath="/" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="BuildingBlocks.Core.Tests" />
+  </ItemGroup>
+
+</Project>
