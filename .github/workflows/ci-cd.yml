@@ -1,6 +1,7 @@
 name: CI/CD
 
-# CI: build, testes e pack de BuildingBlocks.Core e BuildingBlocks.Core.AspNetCore.
+# Workflow genérico, idêntico em todos os repositórios BuildingBlock.*.Sdk.
+# CI: build, testes e pack de todos os projetos empacotáveis em src/.
 # CD: em push na main, publica no nuget.org somente se a versão definida em
 #     Directory.Build.props (VersionPrefix/VersionSuffix) for maior que a última publicada.
 #     Publicação via Trusted Publishing (OIDC), sem API key fixa:
@@ -26,14 +27,16 @@ env:
   DOTNET_NOLOGO: true
   DOTNET_CLI_TELEMETRY_OPTOUT: true
   DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
-  PACKAGE_IDS: BuildingBlocks.Core BuildingBlocks.Core.AspNetCore
 
 jobs:
   ci:
     name: CI · build, test e pack
     runs-on: ubuntu-latest
+    timeout-minutes: 20 # inclui testes de integração com Testcontainers, quando houver
     outputs:
       version: ${{ steps.version.outputs.version }}
+      package-ids: ${{ steps.version.outputs.package-ids }}
+      main-package: ${{ steps.version.outputs.main-package }}
     steps:
       - uses: actions/checkout@v5
 
@@ -59,17 +62,35 @@ jobs:
       - name: Pack
         run: dotnet pack --no-build -c Release -p:ContinuousIntegrationBuild=true
 
-      - name: Versão
+      - name: Pacotes e versão
         id: version
         run: |
-          version=$(dotnet msbuild src/BuildingBlocks.Core/BuildingBlocks.Core.csproj -getProperty:Version -p:Configuration=Release)
-          aspnet=$(dotnet msbuild src/BuildingBlocks.Core.AspNetCore/BuildingBlocks.Core.AspNetCore.csproj -getProperty:Version -p:Configuration=Release)
-          if [ "$version" != "$aspnet" ]; then
-            echo "::error::Versões divergentes: Core=$version, AspNetCore=$aspnet"
+          # Lê PackageId e Version de cada projeto empacotável em src/; todos devem ter a mesma versão
+          version=""
+          ids=()
+          for proj in src/*/*.csproj; do
+            props=$(dotnet msbuild "$proj" -p:Configuration=Release \
+              -getProperty:IsPackable -getProperty:PackageId -getProperty:Version)
+            [ "$(jq -r .Properties.IsPackable <<< "$props")" = "true" ] || continue
+            id=$(jq -r .Properties.PackageId <<< "$props")
+            v=$(jq -r .Properties.Version <<< "$props")
+            if [ -n "$version" ] && [ "$v" != "$version" ]; then
+              echo "::error::Versões divergentes: ${ids[0]}=$version, $id=$v"
+              exit 1
+            fi
+            version=$v
+            ids+=("$id")
+          done
+          if [ ${#ids[@]} -eq 0 ]; then
+            echo "::error::Nenhum projeto empacotável encontrado em src/."
             exit 1
           fi
+          # Pacote principal (link do environment): o de nome mais curto, ex. BuildingBlocks.Core
+          main=$(printf '%s\n' "${ids[@]}" | awk '{ print length, $0 }' | sort -n | head -1 | cut -d' ' -f2)
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "Versão: \`$version\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "package-ids=${ids[*]}" >> "$GITHUB_OUTPUT"
+          echo "main-package=$main" >> "$GITHUB_OUTPUT"
+          echo "Versão \`$version\`: ${ids[*]}" >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v5
         with:
@@ -94,7 +115,7 @@ jobs:
 
       - name: Comparar com o nuget.org
         id: check
-        run: python3 .github/scripts/check-nuget-version.py "${{ needs.ci.outputs.version }}" $PACKAGE_IDS
+        run: python3 .github/scripts/check-nuget-version.py "${{ needs.ci.outputs.version }}" ${{ needs.ci.outputs.package-ids }}
 
   publish:
     name: CD · publicar no NuGet
@@ -103,7 +124,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: nuget
-      url: https://www.nuget.org/packages/BuildingBlocks.Core/${{ needs.ci.outputs.version }}
+      url: https://www.nuget.org/packages/${{ needs.ci.outputs.main-package }}/${{ needs.ci.outputs.version }}
     concurrency:
       group: publish
       cancel-in-progress: false
