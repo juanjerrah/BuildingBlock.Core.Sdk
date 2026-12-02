@@ -1,0 +1,154 @@
+name: CI/CD
+
+# CI: build, testes e pack de BuildingBlocks.Core e BuildingBlocks.Core.AspNetCore.
+# CD: em push na main, publica no nuget.org somente se a versão definida em
+#     Directory.Build.props (VersionPrefix/VersionSuffix) for maior que a última publicada.
+#     Publicação via Trusted Publishing (OIDC), sem API key fixa:
+#     https://learn.microsoft.com/nuget/nuget-org/trusted-publishing#github-actions
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
+  PACKAGE_IDS: BuildingBlocks.Core BuildingBlocks.Core.AspNetCore
+
+jobs:
+  ci:
+    name: CI · build, test e pack
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('Directory.Packages.props', 'Directory.Build.props', '**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-
+
+      - name: Restore
+        run: dotnet restore
+
+      - name: Build
+        run: dotnet build --no-restore -c Release -p:ContinuousIntegrationBuild=true
+
+      - name: Test
+        run: dotnet test --no-build -c Release
+
+      - name: Pack
+        run: dotnet pack --no-build -c Release -p:ContinuousIntegrationBuild=true
+
+      - name: Versão
+        id: version
+        run: |
+          version=$(dotnet msbuild src/BuildingBlocks.Core/BuildingBlocks.Core.csproj -getProperty:Version -p:Configuration=Release)
+          aspnet=$(dotnet msbuild src/BuildingBlocks.Core.AspNetCore/BuildingBlocks.Core.AspNetCore.csproj -getProperty:Version -p:Configuration=Release)
+          if [ "$version" != "$aspnet" ]; then
+            echo "::error::Versões divergentes: Core=$version, AspNetCore=$aspnet"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Versão: \`$version\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: packages
+          path: |
+            artifacts/packages/*.nupkg
+            artifacts/packages/*.snupkg
+          if-no-files-found: error
+          retention-days: 14
+
+  version-check:
+    name: CD · verificar versão
+    needs: ci
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      publish: ${{ steps.check.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/scripts
+
+      - name: Comparar com o nuget.org
+        id: check
+        run: python3 .github/scripts/check-nuget-version.py "${{ needs.ci.outputs.version }}" $PACKAGE_IDS
+
+  publish:
+    name: CD · publicar no NuGet
+    needs: [ci, version-check]
+    if: needs.version-check.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: nuget
+      url: https://www.nuget.org/packages/BuildingBlocks.Core/${{ needs.ci.outputs.version }}
+    concurrency:
+      group: publish
+      cancel-in-progress: false
+    permissions:
+      contents: write # criar a tag e a release
+      id-token: write # token OIDC do GitHub, trocado por uma API key temporária do NuGet
+    env:
+      VERSION: ${{ needs.ci.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: packages
+          path: packages
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+
+      # A API key temporária vale 1 hora: o login fica imediatamente antes do push.
+      - name: NuGet login (OIDC → API key temporária)
+        id: login
+        uses: NuGet/login@v1
+        with:
+          user: ${{ secrets.NUGET_USER }} # nome do perfil no nuget.org, não o e-mail
+
+      - name: Push para o nuget.org
+        env:
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+        run: |
+          # Os .snupkg ao lado de cada .nupkg são enviados junto automaticamente
+          dotnet nuget push "packages/*.nupkg" \
+            --source https://api.nuget.org/v3/index.json \
+            --api-key "$NUGET_API_KEY" \
+            --skip-duplicate
+
+      - name: Tag e release no GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="v$VERSION"
+          flags=()
+          [[ "$VERSION" == *-* ]] && flags+=(--prerelease)
+          gh release create "$tag" packages/*.nupkg \
+            --target "$GITHUB_SHA" \
+            --title "$VERSION" \
+            --generate-notes \
+            "${flags[@]}"
